@@ -1,0 +1,277 @@
+---
+title: "Final Project 2: Reproducible Report on COVID-19 Data"
+author: "Nick Akins"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output: html_document
+---
+
+```{r setup, include=TRUE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(wbstats)
+
+url_confirmed_global <- "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/csse_covid_19_data/csse_covid_19_time_series/time_series_covid19_confirmed_global.csv"
+url_deaths_global    <- "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/csse_covid_19_data/csse_covid_19_time_series/time_series_covid19_deaths_global.csv"
+
+url_confirmed_us <- "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/csse_covid_19_data/csse_covid_19_time_series/time_series_covid19_confirmed_US.csv"
+url_deaths_us    <- "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/csse_covid_19_data/csse_covid_19_time_series/time_series_covid19_deaths_US.csv"
+
+df_confirmed_global <- read_csv(url_confirmed_global)
+df_deaths_global    <- read_csv(url_deaths_global)
+df_confirmed_us     <- read_csv(url_confirmed_us)
+df_deaths_us        <- read_csv(url_deaths_us)
+
+
+df_confirmed_global <- df_confirmed_global %>%
+  select(-Lat, -Long) %>%
+  rename(
+    province_state = `Province/State`,
+    country_region = `Country/Region`
+  )
+
+df_deaths_global <- df_deaths_global %>%
+  select(-Lat, -Long) %>%
+  rename(
+    province_state = `Province/State`,
+    country_region = `Country/Region`
+  )
+
+global_confirmed <- df_confirmed_global %>%
+  pivot_longer(cols = matches("^\\d"),
+               names_to = "date",
+               values_to = "cases") %>%
+  mutate(date = as.Date(date, format = "%m/%d/%y"))
+
+global_deaths <- df_deaths_global %>%
+  pivot_longer(cols = matches("^\\d"),
+               names_to = "date",
+               values_to = "deaths") %>%
+  mutate(date = as.Date(date, format = "%m/%d/%y"))
+
+global <- global_confirmed %>%
+  left_join(global_deaths, by = c("province_state", "country_region", "date")) %>%
+  unite(combined_key, c(province_state, country_region),
+        sep = ", ", na.rm = TRUE, remove = FALSE)
+
+population_global <- wb_data(
+  indicator  = "SP.POP.TOTL",
+  start_date = 2020,
+  end_date   = 2020
+) %>%
+  select(country_region = country,
+         population = SP.POP.TOTL) %>%
+  mutate(country_region = case_when(
+    country_region == "United States" ~ "US",
+    country_region == "Korea, Rep." ~ "Korea, South",
+    country_region == "Russian Federation" ~ "Russia",
+    TRUE ~ country_region
+  ))
+
+global <- global %>%
+  left_join(population_global, by = "country_region") %>%
+  mutate(
+    cases_per_100k  = (cases  / population) * 100000,
+    deaths_per_100k = (deaths / population) * 100000
+  )
+
+glimpse(global)
+
+us_confirmed_long <- df_confirmed_us %>%
+  select(-any_of(c("UID","iso2","iso3","code3","FIPS","Lat","Long_"))) %>%
+  rename(
+    county = Admin2,
+    province_state = Province_State,
+    country_region = Country_Region,
+    combined_key = Combined_Key
+  ) %>%
+  pivot_longer(cols = matches("^\\d"),
+               names_to = "date",
+               values_to = "cases") %>%
+  mutate(date = as.Date(date, format = "%m/%d/%y"))
+
+us_deaths_long <- df_deaths_us %>%
+  select(-any_of(c("UID","iso2","iso3","code3","FIPS","Lat","Long_"))) %>%
+  rename(
+    county = Admin2,
+    province_state = Province_State,
+    country_region = Country_Region,
+    combined_key = Combined_Key
+  ) %>%
+  pivot_longer(cols = matches("^\\d"),
+               names_to = "date",
+               values_to = "deaths") %>%
+  mutate(date = as.Date(date, format = "%m/%d/%y"))
+
+us_pop_lookup <- df_deaths_us %>%
+  rename(
+    county = Admin2,
+    province_state = Province_State,
+    combined_key = Combined_Key
+  ) %>%
+  select(any_of(c("county","province_state","combined_key","Population"))) %>%
+  rename(population = Population)
+
+US <- us_confirmed_long %>%
+  left_join(us_deaths_long, by = c("county","province_state","country_region","combined_key","date")) %>%
+  left_join(us_pop_lookup, by = c("county","province_state","combined_key"))
+
+glimpse(US)
+
+state_pop <- US %>%
+  distinct(province_state, country_region, county, combined_key, population) %>%
+  group_by(province_state, country_region) %>%
+  summarize(population = sum(population, na.rm = TRUE), .groups = "drop")
+
+US_by_state <- US %>%
+  group_by(province_state, country_region, date) %>%
+  summarize(
+    cases  = sum(cases, na.rm = TRUE),
+    deaths = sum(deaths, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(state_pop, by = c("province_state","country_region")) %>%
+  mutate(deaths_per_mill = deaths * 1e6 / population)
+
+US_totals <- US_by_state %>%
+  group_by(country_region, date) %>%
+  summarize(
+    cases = sum(cases, na.rm = TRUE),
+    deaths = sum(deaths, na.rm = TRUE),
+    population = sum(population, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(deaths_per_mill = deaths * 1e6 / population) %>%
+  arrange(date) %>%
+  mutate(
+    new_cases  = cases - lag(cases),
+    new_deaths = deaths - lag(deaths)
+  ) %>%
+  mutate(
+    new_cases  = replace_na(new_cases, 0),
+    new_deaths = replace_na(new_deaths, 0)
+  )
+
+glimpse(US_totals)
+
+# 7-day rolling average
+US_roll <- US_totals %>%
+  arrange(date) %>%
+  mutate(
+    new_cases_7d  = stats::filter(new_cases,  rep(1/7, 7), sides = 1),
+    new_deaths_7d = stats::filter(new_deaths, rep(1/7, 7), sides = 1)
+  ) %>%
+  select(date, new_cases_7d, new_deaths_7d) %>%
+  pivot_longer(cols = c(new_cases_7d, new_deaths_7d),
+               names_to = "metric",
+               values_to = "value")
+
+ggplot(US_roll, aes(x = date, y = value, color = metric)) +
+  geom_line(linewidth = 1) +
+  scale_y_log10() +
+  theme_minimal() +
+  labs(
+    title = "US COVID-19 (7-Day Rolling Average)",
+    x = NULL,
+    y = "Daily Count (Log Scale)"
+  )
+
+# Create lagged dataset
+US_lag <- US_totals %>%
+  arrange(date) %>%
+  mutate(new_cases_lag14 = lag(new_cases, 14)) %>%
+  filter(!is.na(new_cases_lag14),
+         new_deaths > 0,
+         new_cases_lag14 > 0) %>%
+  mutate(
+    log_new_deaths = log10(new_deaths),
+    log_cases_lag14 = log10(new_cases_lag14)
+  )
+
+# Fit model
+mod_lag <- lm(log_new_deaths ~ log_cases_lag14, data = US_lag)
+summary(mod_lag)
+
+# Plot lag model
+ggplot(US_lag, aes(x = log_cases_lag14, y = log_new_deaths)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_minimal() +
+  labs(
+    title = "Lag Model: New Deaths vs Cases (14-Day Lag)",
+    x = "log10(New Cases, Lag 14 Days)",
+    y = "log10(New Deaths)"
+  )
+
+
+US_daily_plot <- US_totals %>%
+  select(date, new_cases, new_deaths) %>%
+  pivot_longer(cols = c(new_cases, new_deaths),
+               names_to = "metric",
+               values_to = "value") %>%
+  mutate(metric = recode(metric,
+                         new_cases = "New Cases",
+                         new_deaths = "New Deaths"))
+
+ggplot(US_daily_plot, aes(date, value, color = metric)) +
+  geom_line(linewidth = 1) +
+  scale_y_log10() +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  labs(
+    title = "COVID-19 in US",
+    x = NULL,
+    y = "Daily Count (Log Scale)",
+    color = ""
+  )
+
+
+us_state_totals <- US_by_state %>%
+  group_by(province_state) %>%
+  summarize(
+    cases = max(cases, na.rm = TRUE),
+    deaths = max(deaths, na.rm = TRUE),
+    population = max(population, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    cases_per_thou = 1000 * cases / population,
+    deaths_per_thou = 1000 * deaths / population
+  ) %>%
+  filter(population > 0, cases > 0) %>%
+  arrange(desc(deaths_per_thou))
+
+top10 <- us_state_totals %>% slice(1:10)
+
+ggplot(top10, aes(x = reorder(province_state, deaths_per_thou), y = deaths_per_thou)) +
+  geom_col() +
+  coord_flip() +
+  theme_minimal() +
+  labs(
+    title = "Top 10 States by Deaths per 1,000 Residents",
+    x = NULL,
+    y = "Deaths per 1,000"
+  )
+
+mod <- lm(deaths_per_thou ~ cases_per_thou, data = us_state_totals)
+summary(mod)
+
+ggplot(us_state_totals, aes(x = cases_per_thou, y = deaths_per_thou)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_minimal() +
+  labs(
+    title = "Deaths vs Cases per 1,000 by State",
+    x = "Cases per 1,000",
+    y = "Deaths per 1,000"
+  )
+
+```
+
+Conclusion
+
+This report presented a reproducible analysis of COVID-19 data from the Johns Hopkins CSSE repository. By transforming cumulative counts into daily and per-capita measures, we identified clear waves of infection across the United States.
+
+The regression and lag models showed a strong positive relationship between cases and deaths, consistent with the expected delay between infection and mortality. While reporting differences and testing limitations may affect precision, the analysis demonstrates how reproducible data workflows can turn raw public health data into meaningful insights.
